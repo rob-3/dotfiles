@@ -24,7 +24,7 @@ vim.opt.lbr = true
 vim.opt.smartindent = true
 vim.opt.formatoptions:append({ "o", "r" })
 vim.opt.lcs:append({ space = "·" })
-vim.opt.completeopt = { "fuzzy", "menu", "noselect" }
+vim.opt.completeopt = { "fuzzy", "menu", "menuone", "noselect" }
 vim.cmd.colorscheme("habamax")
 
 vim.api.nvim_set_hl(0, "Search", { bg = "#FFFF00", fg = "#000000" })
