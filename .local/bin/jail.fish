@@ -309,6 +309,8 @@ if test -L /etc/resolv.conf
 end
 
 # ---- user bindings (added last, so they can shadow the defaults) -------
+# Apply read-write binds first, then read-only binds, so -r overrides -d for
+# overlapping paths.
 for d in $rw_dirs
     set -a cmd --bind "$d" "$d"
 end

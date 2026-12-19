@@ -1,17 +1,14 @@
 #!/usr/bin/env bb
 ;; pi -- run pi inside the `jail` sandbox.
 ;;
-;;   pi                      # all arguments are passed to pi
-;;   pij <jail flags> [-- <pi flags>]
+;;   pi [jail flags] [-- <pi flags>]
 ;;
-;; `pij` is a symlink to this script. Jail flags come before `--`, pi flags
-;; after:  pij -d ~/src -a github.com --net-public -- --resume
+;; Jail flags come before `--`, pi flags after:
+;;   pi -d ~/src -a github.com --net-public -- --resume
 ;;
-;; The jail sees only the session store, settings.json, APPEND_SYSTEM.md and
-;; $PWD, and can only reach openrouter.ai. The real API key never enters the
-;; jail: jail-proxy swaps the placeholder below for the key from auth.json via
-;; TLS interception. With --net-host there is no interception, so no injected
-;; credentials either.
+;; The jail sees pi's config tree (~/.config/pi) read-write and $PWD, and can
+;; reach openrouter.ai by default. auth.json is writable from inside the jail;
+;; the credential is not hidden from the jail.
 
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
@@ -20,12 +17,12 @@
 (def home (or (System/getenv "HOME") "/"))
 (def xdg-config (or (not-empty (System/getenv "XDG_CONFIG_HOME"))
                     (fs/path home ".config")))
-(def xdg-state (or (not-empty (System/getenv "XDG_STATE_HOME"))
-                   (fs/path home ".local" "state")))
 (def agent (or (not-empty (System/getenv "PI_CODING_AGENT_DIR"))
               (fs/path xdg-config "pi" "agent")))
 (defn jp [& parts] (str (apply fs/path parts)))
 
+;; pi's config root, mounted read-write into the jail
+(def pi-config (jp xdg-config "pi"))
 ;; pi's default session store, next to the rest of the agent config
 (def session-dir (jp agent "sessions"))
 
@@ -35,6 +32,15 @@
       [(vec (take i args)) (vec (drop (inc i) args))]
       [(vec args) []])))
 
+(defn find-jail []
+  (or (some-> (fs/which "jail") str)
+      (let [self (System/getProperty "babashka.file")
+            sibling (when self
+                      (fs/path (fs/parent (fs/absolutize self)) "jail"))]
+        (when (and sibling (fs/executable? sibling))
+          (str sibling)))
+      "jail"))
+
 (defn host-net? [jail-flags]
   (boolean (some #{"--net-host"} jail-flags)))
 
@@ -43,20 +49,21 @@
         ["-E" "HOME" "-e" (str "PI_CODING_AGENT_DIR=" agent)]
         (when-not (host-net? jail-flags)
           ["-a" "openrouter.ai"
-           "--mitm-ca" (jp xdg-state "jail-proxy")
-           "--inject-auth-from" (jp agent "auth.json")
-           "-e" "OPENROUTER_API_KEY=jail-placeholder-0000"
            "-e" "PI_SKIP_VERSION_CHECK=1"]))))
 
 (defn config-opts []
+  (fs/create-dirs pi-config)
   (fs/create-dirs session-dir)
-  (vec
-   (concat
-    (mapcat (fn [f]
-              (let [p (jp agent f)]
-                (when (fs/regular-file? p) ["-r" p])))
-            ["settings.json" "APPEND_SYSTEM.md" "keybindings.json"])
-    ["-d" session-dir])))
+  ;; Mount pi's entire config tree read-write by default.
+  ["-d" pi-config])
+
+(defn pi-opts [pi-flags]
+  ;; Keep pi pointed at the same config dir, unless the caller overrides it.
+  (if (some #(or (= % "--agent-dir")
+                 (str/starts-with? % "--agent-dir="))
+            pi-flags)
+    []
+    ["--agent-dir" agent]))
 
 (defn cwd-opts []
   ;; Bind the project, but never $HOME or / -- that would hand the jail the
@@ -67,12 +74,13 @@
 
 (defn -main [args]
   (let [[jail-flags pi-flags] (split-at-dash args)
-        cmd (concat ["jail"]
+        cmd (concat [(find-jail)]
                     (base-opts jail-flags)
                     (config-opts)
                     (cwd-opts)
                     jail-flags
                     ["--" "pi"]
+                    (pi-opts pi-flags)
                     pi-flags)]
     (p/exec (vec cmd))))
 

@@ -578,13 +578,14 @@
   (mapv #(.getHostAddress ^InetAddress %) addrs))
 
 (defn relay!
-  "Open the first reachable upstream, let `before` write to it, then pump
-   bytes both ways. Fails the client with 502 when nothing connects."
+  "Open the first reachable upstream, let `before` write to the upstream and
+   client, then pump bytes both ways. Fails the client with 502 when nothing
+   connects."
   [^InputStream in ^OutputStream out targets port before ok-line fail-line]
   (if-let [[addr up] (open-target targets port 15000)]
     (try
       (log ok-line "->" (.getHostAddress ^InetAddress addr))
-      (when before (before (.getOutputStream up)))
+      (when before (before (.getOutputStream up) out))
       (pump in out (.getInputStream up) (.getOutputStream up))
       (finally (close-quiet up)))
     (do (log fail-line) (http-fail out 502))))
@@ -605,9 +606,9 @@
 
       :else
       (relay! in out targets port
-              (fn [uout]
-                (.write uout (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" ISO))
-                (.flush uout))
+              (fn [_uout cout]
+                (.write cout (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" ISO))
+                (.flush cout))
               line
               (str "connect-fail CONNECT " host ":" port)))))
 
@@ -626,7 +627,7 @@
           (do (log "deny" method (str host ":" port) (addrs->str addrs))
               (http-fail out 403))
           (relay! in out targets port
-                  (fn [uout]
+                  (fn [uout _cout]
                     (.write uout (.getBytes (str method " " path " " version "\r\n") ISO))
                     (when-let [tail (after-first-crlf head)]
                       (.write uout ^bytes tail))
