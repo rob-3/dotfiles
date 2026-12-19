@@ -18,18 +18,13 @@
 
 (require '[babashka.cli :as cli]
          '[babashka.fs :as fs]
-         '[babashka.process :as p]
-         '[cheshire.core :as json]
          '[clojure.string :as str])
 
-(import '[java.io ByteArrayInputStream ByteArrayOutputStream FileInputStream InputStream OutputStream]
+(import '[java.io ByteArrayOutputStream InputStream OutputStream]
         '[java.net InetAddress InetSocketAddress ServerSocket Socket
           StandardProtocolFamily UnixDomainSocketAddress]
         '[java.nio.channels Channels ServerSocketChannel]
-        '[java.nio.charset StandardCharsets]
-        '[java.security KeyStore]
-        '[java.security.cert CertificateFactory]
-        '[javax.net.ssl SSLContext KeyManagerFactory TrustManagerFactory])
+        '[java.nio.charset StandardCharsets])
 
 (def ^:private ISO StandardCharsets/ISO_8859_1)
 (def ^:private ^bytes CRLF (.getBytes "\r\n" ISO))
@@ -48,13 +43,9 @@
 
 (defn parse-args [args]
   (cli/parse-opts args
-    {:coerce {:mitm-port :long}
-     :collect {:listen (fnil conj []) :allow (fnil conj [])}
-     :exec-args {:listen [] :allow [] :allow-only false :mitm-port 443
-                 :inject-auth-provider "openrouter"}
-     :spec {:listen {} :allow {} :allow-only {} :mitm-ca {} :mitm-port {}
-            :upstream-ca {} :openssl {} :inject-auth-from {}
-            :inject-auth-env {} :inject-auth-provider {}}
+    {:collect {:listen (fnil conj []) :allow (fnil conj [])}
+     :exec-args {:listen [] :allow [] :allow-only false}
+     :spec {:listen {} :allow {} :allow-only {}}
      :restrict true}))
 
 ;; ------------------------------------------------------------------- IPs --
@@ -206,44 +197,6 @@
                 (.toByteArray out)
                 (recur (inc n)))))))))
 
-(defn copy-exact [^InputStream in ^OutputStream out ^long n]
-  (loop [left n]
-    (if (zero? left)
-      true
-      (let [b (.readNBytes in (int (min left 65536)))]
-        (if (empty? b)
-          false
-          (do (.write out ^bytes b)
-              (.flush out)
-              (recur (- left (alength ^bytes b)))))))))
-
-(defn transfer-chunked [^InputStream in ^OutputStream out]
-  (try
-    (loop []
-      (let [line (read-until in CRLF)]
-        (if-not line
-          false
-          (do
-            (.write out line)
-            (let [sz (try (Long/parseLong
-                           (str/trim (first (str/split (String. ^bytes line ISO) #";")))
-                           16)
-                          (catch Exception _ -1))]
-              (cond
-                (neg? sz) false
-                (zero? sz) (loop []
-                             (let [t (read-until in CRLF)]
-                               (if-not t
-                                 false
-                                 (do (.write out t) (.flush out)
-                                     (if (and (= 2 (alength ^bytes t))
-                                              (= CR (aget ^bytes t 0)) (= LF (aget ^bytes t 1)))
-                                       true
-                                       (recur))))))
-                (and (copy-exact in out sz) (copy-exact in out 2)) (recur)
-                :else false))))))
-    (catch Exception _ false)))
-
 (defn splice [^InputStream in ^OutputStream out]
   (try
     (.transferTo in out)
@@ -345,235 +298,6 @@
         msg (str "HTTP/1.1 " code " " reason "\r\nContent-Length: 0\r\n\r\n")]
     (try (.write out (.getBytes msg ISO)) (.flush out) (catch Exception _))))
 
-(defn header-value [lines name]
-  (some (fn [^String line]
-          (let [i (.indexOf line ":")]
-            (when (pos? i)
-              (when (= (str/lower-case (str/trim (subs line 0 i))) name)
-                (str/trim (subs line (inc i)))))))
-        lines))
-
-(defn relay-requests [^InputStream in ^OutputStream out key]
-  (let [auth (when key (str "Authorization: Bearer " key))]
-    (try
-      (loop []
-        (let [head (read-until in CRLFCRLF)]
-          (if-not head
-            (close-quiet out)
-            (let [s (String. ^bytes head ISO)
-                  body (subs s 0 (max 0 (- (count s) 4)))
-                  lines (str/split body #"\r\n")]
-              (if (empty? (first lines))
-                (close-quiet out)
-                (let [kept (into [(first lines)]
-                                 (remove (fn [^String line]
-                                           (let [i (.indexOf line ":")
-                                                 n (when (pos? i)
-                                                     (str/lower-case (str/trim (subs line 0 i))))]
-                                             (or (= n "proxy-authorization")
-                                                 (and auth (= n "authorization")))))
-                                         (rest lines)))
-                      kept (if auth (conj kept auth) kept)]
-                  (.write out (.getBytes (str (str/join "\r\n" kept) "\r\n\r\n") ISO))
-                  (.flush out)
-                  (let [te (header-value lines "transfer-encoding")
-                        cl (header-value lines "content-length")]
-                    (cond
-                      (and te (str/includes? (str/lower-case te) "chunked"))
-                      (if (transfer-chunked in out) (recur) (close-quiet out))
-                      cl
-                      (if (copy-exact in out (parse-long cl)) (recur) (close-quiet out))
-                      :else (recur)))))))))
-      (catch Exception _ (close-quiet out)))))
-
-;; ------------------------------------------------------------------- TLS --
-
-(defn find-openssl []
-  (or (some-> (fs/which "openssl") str)
-      (->> (fs/list-dir "/nix/store")
-           (filter #(str/includes? (str (fs/file-name %)) "openssl"))
-           (map #(fs/path % "bin" "openssl"))
-           (filter fs/executable?)
-           (sort)
-           (first)
-           (str))))
-
-(defn keystore-context [^String cert ^String key openssl]
-  (let [p12 (fs/create-temp-file {:prefix "jail-proxy-" :suffix ".p12"})]
-    (try
-      (p/check (p/sh openssl "pkcs12" "-export" "-in" cert "-inkey" key
-                     "-out" (str p12) "-passout" "pass:"))
-      (let [ks (KeyStore/getInstance "PKCS12")]
-        (with-open [i (FileInputStream. (fs/file p12))] (.load ks i (char-array 0)))
-        (let [kmf (KeyManagerFactory/getInstance (KeyManagerFactory/getDefaultAlgorithm))]
-          (.init kmf ks (char-array 0))
-          (doto (SSLContext/getInstance "TLS")
-            (.init (.getKeyManagers kmf) nil nil))))
-      (finally (fs/delete-if-exists p12)))))
-
-(defn pem-certificates [^String file]
-  ;; CertificateFactory.generateCertificates chokes on NixOS' 118-cert bundle
-  ;; ("extra data at the end"), so split the PEM blocks ourselves.
-  (let [cf (CertificateFactory/getInstance "X.509")]
-    (for [pem (re-seq #"(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----"
-                      (slurp file))]
-      (with-open [i (ByteArrayInputStream. (.getBytes ^String pem StandardCharsets/US_ASCII))]
-        (.generateCertificate cf i)))))
-
-(defn trust-context [^String ca-file]
-  (let [ks (KeyStore/getInstance "PKCS12")]
-    (.load ks nil (char-array 0))
-    (doseq [[i cert] (map-indexed vector (pem-certificates ca-file))]
-      (.setCertificateEntry ks (str "ca-" i) cert))
-    (let [tmf (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm))]
-      (.init tmf ks)
-      (doto (SSLContext/getInstance "TLS")
-        (.init nil (.getTrustManagers tmf) nil)))))
-
-(defn upstream-context [ca]
-  (if ca
-    (trust-context ca)
-    (if-let [f (or (some #(when (and % (fs/regular-file? %)) %)
-                         [(System/getenv "SSL_CERT_FILE")
-                          (System/getenv "NIX_SSL_CERT_FILE")
-                          (System/getenv "CURL_CA_BUNDLE")])
-                    (some #(when (fs/regular-file? %) %)
-                          ["/etc/ssl/certs/ca-certificates.crt" "/etc/ssl/cert.pem"
-                           "/etc/ssl/certs/ca-bundle.crt"]))]
-      (trust-context f)
-      (SSLContext/getDefault))))
-
-(defn tls-client [^Socket raw ^SSLContext ctx ^String host port]
-  (let [s (.createSocket (.getSocketFactory ctx) raw host (int port) true)]
-    (.setUseClientMode s true)
-    (let [p (.getSSLParameters s)]
-      (.setApplicationProtocols p (into-array String ["http/1.1"]))
-      (.setSSLParameters s p))
-    (.startHandshake s)
-    s))
-
-(defn tls-server [^Socket raw ^SSLContext ctx]
-  (let [s (.createSocket (.getSocketFactory ctx) raw "localhost" 443 true)]
-    (.setUseClientMode s false)
-    (let [p (.getSSLParameters s)]
-      (.setApplicationProtocols p (into-array String ["http/1.1"]))
-      (.setSSLParameters s p))
-    (.startHandshake s)
-    s))
-
-(defn ensure-ca! [m]
-  (let [{:keys [ca-cert ca-key openssl]} m]
-    (when-not (and (fs/regular-file? ca-cert) (fs/regular-file? ca-key))
-      (p/check (p/sh openssl "req" "-x509" "-newkey" "ec"
-                     "-pkeyopt" "ec_paramgen_curve:prime256v1" "-nodes"
-                     "-keyout" ca-key "-out" ca-cert "-days" "3650"
-                     "-subj" "/CN=jail-proxy local CA"
-                     "-addext" "basicConstraints=critical,CA:TRUE"
-                     "-addext" "keyUsage=critical,keyCertSign,cRLSign"))
-      (fs/set-posix-file-permissions ca-key "rw-------")
-      (log "mitm: generated CA" ca-cert))))
-
-(defn make-leaf! [m host]
-  (let [{:keys [cert-dir ca-cert ca-key openssl]} m
-        safe (str/replace host #"[^A-Za-z0-9._-]" "_")
-        cert (str (fs/path cert-dir (str safe ".pem")))
-        key (str (fs/path cert-dir (str safe ".key")))]
-    (when-not (and (fs/regular-file? cert) (fs/regular-file? key))
-      (locking (:lock m)
-        (when-not (and (fs/regular-file? cert) (fs/regular-file? key))
-          (let [csr (str (fs/path cert-dir (str safe ".csr")))
-                ext (str (fs/path cert-dir (str safe ".ext")))
-                san (if (ip-literal? host) (str "IP:" host) (str "DNS:" host))]
-            (spit ext (str "subjectAltName=" san "\n"
-                           "basicConstraints=CA:FALSE\n"
-                           "extendedKeyUsage=serverAuth\n"))
-            (try
-              (p/check (p/sh openssl "req" "-new" "-newkey" "ec"
-                             "-pkeyopt" "ec_paramgen_curve:prime256v1" "-nodes"
-                             "-keyout" key "-out" csr "-subj" (str "/CN=" host)))
-              (p/check (p/sh openssl "x509" "-req" "-in" csr "-CA" ca-cert
-                             "-CAkey" ca-key "-CAcreateserial" "-out" cert
-                             "-days" "30" "-sha256" "-extfile" ext))
-              (finally
-                (fs/delete-if-exists csr)
-                (fs/delete-if-exists ext)))
-            (fs/set-posix-file-permissions key "rw-------")))))
-    [cert key]))
-
-(defn server-context [m host]
-  (locking (:lock m)
-    (or (get @(:contexts m) host)
-        (let [[cert key] (make-leaf! m host)
-              ctx (keystore-context cert key (:openssl m))]
-          (swap! (:contexts m) assoc host ctx)
-          ctx))))
-
-(defn make-mitm [ca-dir port upstream-ca openssl]
-  (let [dir (str (fs/absolutize (fs/expand-home ca-dir)))
-        m {:dir dir
-           :cert-dir (str (fs/path dir "certs"))
-           :ca-cert (str (fs/path dir "ca.pem"))
-           :ca-key (str (fs/path dir "ca.key"))
-           :port port
-           :openssl (or openssl (find-openssl))
-           :upstream-ctx (upstream-context upstream-ca)
-           :contexts (atom {})
-           :lock (Object.)}]
-    (when-not (:openssl m)
-      (log "jail-proxy: --mitm-ca needs the openssl CLI (install it or pass --openssl PATH)")
-      (System/exit 1))
-    (fs/create-dirs (:cert-dir m))
-    (ensure-ca! m)
-    m))
-
-(defn make-injector [path env provider]
-  (let [warned (atom false)
-        path (when path (str (fs/expand-home path)))]
-    (fn []
-      (or (when path
-            (try
-              (let [k (get-in (json/parse-string (slurp path)) [provider "key"])]
-                (cond
-                  (not (string? k)) nil
-                  (str/starts-with? k "!")
-                  (let [r (p/sh (subs k 1) {:out :string})]
-                    (when (zero? (:exit r)) (str/trim (:out r))))
-                  :else (not-empty k)))
-              (catch Exception e
-                (when-not @warned
-                  (log "inject: cannot read" path (.getMessage e))
-                  (reset! warned true))
-                nil)))
-          (when env (System/getenv env))))))
-
-(defn handle-mitm [^Socket client ^InputStream in ^OutputStream out host port targets
-                   mitm injector]
-  (let [up (some (fn [^InetAddress a]
-                   (try (let [raw (Socket.)]
-                          (.connect raw (InetSocketAddress. a (int port)) 20000)
-                          (tls-client raw (:upstream-ctx mitm) host port))
-                        (catch Exception _ nil)))
-                 targets)]
-    (if-not up
-      (do (log "mitm-upstream-fail" (str host ":" port)) (http-fail out 502))
-      (try
-        (let [ctx (server-context mitm host)]
-          (.write out (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" ISO))
-          (.flush out)
-          (let [client-tls (tls-server client ctx)
-                cin (.getInputStream client-tls)
-                cout (.getOutputStream client-tls)
-                uin (.getInputStream up)
-                uout (.getOutputStream up)
-                key (when injector (injector))]
-            (log "mitm" (str host ":" port) (str "inject=" (if key "yes" "no")))
-            (let [f (future (splice uin cout))
-                  g (future (relay-requests cin uout key))]
-              @f @g)))
-        (catch Exception e
-          (log "mitm-error" (str host ":" port) (.getMessage e)))
-        (finally (close-quiet up))))))
-
 (defn addrs->str [addrs]
   (mapv #(.getHostAddress ^InetAddress %) addrs))
 
@@ -590,21 +314,14 @@
       (finally (close-quiet up)))
     (do (log fail-line) (http-fail out 502))))
 
-(defn handle-connect [^Socket client ^InputStream in ^OutputStream out ^String host
-                      port policy mitm injector]
+(defn handle-connect [^InputStream in ^OutputStream out ^String host
+                      port policy]
   (let [addrs (resolve-addrs host)
         [allowed targets] (check policy host port addrs)
         line (str "allow CONNECT " host ":" port)]
-    (cond
-      (not allowed)
+    (if-not allowed
       (do (log "deny CONNECT" (str host ":" port) (addrs->str addrs))
           (http-fail out 403))
-
-      (and mitm (= port (:port mitm)))
-      (do (log line "(tls intercept)")
-          (handle-mitm client in out host port targets mitm injector))
-
-      :else
       (relay! in out targets port
               (fn [_uout cout]
                 (.write cout (.getBytes "HTTP/1.1 200 Connection Established\r\n\r\n" ISO))
@@ -635,8 +352,7 @@
                   (str "allow " method " " host ":" port)
                   (str "connect-fail " method " " host ":" port)))))))
 
-(defn handle-http [^Socket client ^InputStream in ^OutputStream out ^bytes first-byte
-                   policy mitm injector]
+(defn handle-http [^InputStream in ^OutputStream out ^bytes first-byte policy]
   (let [rest-head (read-until in CRLFCRLF)]
     (if-not rest-head
       (close-quiet out)
@@ -656,18 +372,18 @@
                     port (try (parse-long port) (catch Exception _ nil))]
                 (if-not port
                   (http-fail out 400)
-                  (handle-connect client in out host port policy mitm injector)))
+                  (handle-connect in out host port policy)))
               (handle-absolute in out head method target version policy))))))))
 
 ;; -------------------------------------------------------------- listeners --
 
-(defn handle-conn [^Socket s policy mitm injector]
+(defn handle-conn [^Socket s policy]
   (try
     (let [in (.getInputStream s) out (.getOutputStream s)]
       (when-let [b (read-bytes in 1)]
         (if (= 5 (bit-and 0xff (aget ^bytes b 0)))
           (handle-socks b in out policy)
-          (handle-http s in out b policy mitm injector))))
+          (handle-http in out b policy))))
     (catch Exception e
       (log "conn-error" (.getMessage e)))
     (finally (close-quiet s))))
@@ -718,24 +434,12 @@
                  (log "jail-proxy:" (.getMessage e))
                  (System/exit 2)))
         policy (make-policy (:allow opts) (:allow-only opts))
-        _ (log "policy" (describe-policy policy))
-        mitm (when-let [ca (:mitm-ca opts)]
-               (make-mitm ca (:mitm-port opts) (:upstream-ca opts) (:openssl opts)))
-        injector (when (or (:inject-auth-from opts) (:inject-auth-env opts))
-                   (when-not mitm
-                     (log "jail-proxy: --inject-auth-* needs --mitm-ca")
-                     (System/exit 1))
-                   (make-injector (:inject-auth-from opts) (:inject-auth-env opts)
-                                  (:inject-auth-provider opts)))]
+        _ (log "policy" (describe-policy policy))]
     (when-not (seq (:listen opts))
       (log "jail-proxy: --listen is required")
       (System/exit 1))
-    (when mitm
-      (log "mitm" (str "ca=" (:ca-cert mitm) " port=" (:port mitm)
-                       " openssl=" (:openssl mitm)
-                       " inject=" (if injector "yes" "no"))))
     (doseq [spec (:listen opts)]
-      (start-listener spec #(handle-conn % policy mitm injector)))
+      (start-listener spec #(handle-conn % policy)))
     @(promise)))
 
 (when *command-line-args* (apply -main *command-line-args*))
