@@ -23,6 +23,8 @@
 
 ;; pi's config root, mounted read-write into the jail
 (def pi-config (jp xdg-config "pi"))
+;; Global jj config, mounted read-write into the jail
+(def jj-config (jp xdg-config "jj"))
 ;; pi's default session store, next to the rest of the agent config
 (def session-dir (jp agent "sessions"))
 
@@ -53,9 +55,10 @@
 
 (defn config-opts []
   (fs/create-dirs pi-config)
+  (fs/create-dirs jj-config)
   (fs/create-dirs session-dir)
-  ;; Mount pi's entire config tree read-write by default.
-  ["-d" pi-config])
+  ;; Mount pi's entire config tree and global jj config read-write by default.
+  ["-d" pi-config "-d" jj-config])
 
 (defn pi-opts [pi-flags]
   ;; Keep pi pointed at the same config dir, unless the caller overrides it.

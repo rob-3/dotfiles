@@ -39,7 +39,7 @@ if status is-interactive
 	abbr vimrc "nvim ~/.config/nvim/init.lua"
 	abbr vimdiff "nvim -d"
 	abbr shell --set-cursor "nix shell nixpkgs#%"
-	abbr ntfy --set-cursor "curl https://rob-3.dev/ntfy/general -d \"%\""
+	abbr ntfy --set-cursor "curl https://ntfy.rob-3.dev/general -d \"%\""
 	abbr until --set-cursor "while not %; sleep 1; end"
 
 	set fish_greeting

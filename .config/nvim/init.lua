@@ -79,11 +79,11 @@ vim.g["conjure#mapping#def_word"] = ""
 -- vim.g.disable_virtual_text = 1
 
 require("lazy").setup({
-  {
-    'nvim-treesitter/nvim-treesitter',
-    lazy = false,
-    build = ':TSUpdate'
-  },
+  -- {
+  --   'nvim-treesitter/nvim-treesitter',
+  --   lazy = false,
+  --   build = ':TSUpdate'
+  -- },
   {
     'ibhagwan/fzf-lua',
     config = function()
